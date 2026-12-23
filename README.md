@@ -448,7 +448,8 @@ Options
                     This page
 
 --ignore-errors
-                    Will continue the read/write loop on write error
+                    Will continue the read/write loop on write error,
+                    or when some shards of the source do not return results
                     (default: false)
 
 --ignore-es-write-errors
