@@ -90,16 +90,28 @@ describe('Base Transport', function () {
       transport.stream.emit('data', 'elem2')
     })
 
-    it('should emit stream errors', function (done) {
+    it('should fail the current read on stream errors', function (done) {
       const error = new Error('test error')
-      mockParent.emit = (type, err) => {
-        type.should.equal('error')
+      transport.thisGetCallback = (err) => {
         err.should.equal(error)
         done()
       }
 
       transport.__setupStreamEvents()
       transport.stream.emit('error', error)
+    })
+
+    it('should fail the next read when the stream breaks between two reads', function (done) {
+      const error = new Error('test error')
+      transport.thisGetCallback = () => {}
+      transport.lineCounter = 1
+
+      transport.__setupStreamEvents()
+      transport.stream.emit('error', error)
+      transport.get(100, 0, (err) => {
+        should(err).equal(error)
+        done()
+      })
     })
   })
 
