@@ -395,8 +395,8 @@ Options
                     If the output refuses a document, its batch (see --limit)
                     stays in the input. So does a document that changes
                     during the dump. From Elasticsearch to Elasticsearch,
-                    documents without a version (indexes without sequence
-                    numbers, --scrollId) also stay.
+                    documents without a usable version (no sequence
+                    numbers, --scrollId, some --versionType) also stay.
                     (default: false)
 
 --delete-with-routing

@@ -1,4 +1,5 @@
 const fs = require('fs')
+const { spawn } = require('child_process')
 const http = require('http')
 const os = require('os')
 const path = require('path')
@@ -76,9 +77,12 @@ describe('--delete', () => {
           const lines = body.trim().split('\n').map(line => JSON.parse(line))
           const items = []
           for (let i = 0; i < lines.length; i += 2) {
-            const { _index, _id } = lines[i].index
+            const { _index, _id, version, version_type: versionType } = lines[i].index
             const taken = typeof lines[i + 1].test === 'boolean'
-            if (taken) { put(_index, _id, lines[i + 1]) }
+            if (taken) {
+              put(_index, _id, lines[i + 1])
+              if (versionType) { indexes[_index].get(_id)._version = version }
+            }
             items.push({ index: { _index, _id, status: taken ? 201 : 400 } })
           }
           // slower than the reads, so that later pages are read before the first write ends
@@ -182,6 +186,7 @@ describe('--delete', () => {
     dump({ 'ignore-errors': true }, err => {
       should(err).be.null()
       ids('source').should.eql(['3', '4'])
+      errors.should.eql(['kept 2 documents: writing their batch failed'])
       done()
     })
   })
@@ -213,6 +218,7 @@ describe('--delete', () => {
     dump({}, err => {
       should(err).be.null()
       ids('source').should.eql(['5'])
+      errors.should.eql(['kept 1 documents: they were changed or deleted after they were read, or they need --delete-with-routing'])
       indexes.source.get('5')._source.should.eql({ test: false })
       done()
     })
@@ -244,7 +250,7 @@ describe('--delete', () => {
         should(err).be.null()
         ids('source').should.eql(IDS)
         indexes.source.get('1')._source.should.eql({ test: false })
-        errors.should.eql(['kept 5 documents: they have no version to check for changes'])
+        errors.should.eql(['kept 5 documents: they have no usable version to check for changes'])
         done()
       })
     })
@@ -255,6 +261,45 @@ describe('--delete', () => {
         ids('source').should.be.empty()
         done()
       })
+    })
+  })
+
+  ;[
+    ['force', 'source', IDS],
+    ['external_gte', 'source', IDS],
+    ['external', 'moved', []]
+  ].forEach(([versionType, index, left]) => {
+    it(`checks the version with --versionType=${versionType} before Elasticsearch 7`, done => {
+      version = '6.8.0'
+      const output = `http://127.0.0.1:${server.address().port}/${index}`
+      dump({ output, versionType, handleVersion: true, searchBody: { version: true } }, err => {
+        should(err).be.null()
+        ids(index).should.eql(IDS)
+        ids('source').should.eql(left)
+        done()
+      })
+    })
+  })
+
+  it('tells how many documents were kept when the deletes are interrupted', done => {
+    let output = ''
+    const child = spawn(process.execPath, [
+      path.join(__dirname, '..', 'bin', 'elasticdump'),
+      `--input=http://127.0.0.1:${server.address().port}/source`,
+      `--output=${path.join(dir, 'out.json')}`,
+      '--delete',
+      '--limit=1'
+    ])
+    onDelete = () => {
+      onDelete = () => {}
+      child.kill('SIGINT')
+    }
+    child.stderr.on('data', chunk => { output += chunk })
+    child.on('close', () => {
+      const left = ids('source').length
+      left.should.be.above(0)
+      output.should.containEql(`kept ${left} documents: the dump was interrupted`)
+      done()
     })
   })
 
