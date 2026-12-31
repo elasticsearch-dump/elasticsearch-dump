@@ -8,11 +8,25 @@ const Elasticdump = require(path.join(__dirname, '..', 'elasticdump.js'))
 const IDS = ['1', '2', '3', '4', '5']
 
 describe('--delete', () => {
-  let server, version, indexes, seqNo, searches, deleteUrls, onBulk, readDelay, dir
+  let server, version, indexes, seqNo, searches, deleteUrls, onBulk, onDelete, readDelay, pages, errors, dir
+  const consoleError = console.error
 
   const put = (index, id, source) => {
     indexes[index] = indexes[index] || new Map()
     indexes[index].set(id, { _source: source, _seq_no: seqNo++, _primary_term: 1, _version: (indexes[index].get(id)?._version || 0) + 1 })
+  }
+  const toPages = (index, size, withVersion, withSeqNo) => {
+    const hits = [...indexes[index]].map(([_id, { _source, _version, _seq_no: _seqNo, _primary_term: _primaryTerm }]) => ({
+      _index: index,
+      _id,
+      _routing: `r${_id}`,
+      _source,
+      ...(withVersion && { _version }),
+      ...(withSeqNo && { _seq_no: _seqNo, _primary_term: _primaryTerm })
+    }))
+    const pages = []
+    while (hits.length > 0) { pages.push(hits.splice(0, size)) }
+    return pages
   }
   const ids = index => [...(indexes[index] || new Map()).keys()].sort()
 
@@ -25,10 +39,12 @@ describe('--delete', () => {
     searches = []
     deleteUrls = []
     onBulk = () => {}
+    onDelete = () => {}
     readDelay = 0
+    pages = []
+    errors = []
+    console.error = message => errors.push(message)
     IDS.forEach(id => put('source', id, { test: true }))
-    let pages = []
-
     server = http.createServer((req, res) => {
       let body = ''
       req.on('data', chunk => { body += chunk })
@@ -45,9 +61,13 @@ describe('--delete', () => {
 
         if (req.method === 'DELETE') {
           deleteUrls.push(req.url)
+          const refusal = onDelete()
+          if (refusal) { return answer({ error: { type: refusal } }, 403) }
           const doc = indexes[index].get(id)
           const asked = url.searchParams.get(version.startsWith('6') ? 'version' : 'if_seq_no')
-          const isRead = asked === null || asked === String(version.startsWith('6') ? doc._version : doc._seq_no)
+          if (!doc) { return answer({}, asked === null ? 404 : 409) }
+          // Elasticsearch takes -2 as no condition
+          const isRead = asked === null || asked === '-2' || asked === String(version.startsWith('6') ? doc._version : doc._seq_no)
           if (isRead) { indexes[index].delete(id) }
           return answer({}, isRead ? 200 : 409)
         }
@@ -73,16 +93,8 @@ describe('--delete', () => {
         if (!url.pathname.endsWith('/scroll')) {
           const search = JSON.parse(body)
           searches.push(search)
-          const hits = [...indexes[index]].map(([_id, { _source, _version, _seq_no: _seqNo, _primary_term: _primaryTerm }]) => ({
-            _index: index,
-            _id,
-            _routing: `r${_id}`,
-            _source,
-            ...(search.version && { _version }),
-            ...(search.seq_no_primary_term && { _seq_no: _seqNo, _primary_term: _primaryTerm })
-          }))
-          pages = []
-          while (hits.length > 0) { pages.push(hits.splice(0, search.size)) }
+          const isAsked = option => search[option] || url.searchParams.get(option)
+          pages = toPages(index, search.size, isAsked('version'), isAsked('seq_no_primary_term'))
         }
         const hits = pages.shift() || []
         setTimeout(() => answer({ _scroll_id: 'scroll', hits: { total: { value: 5, relation: 'eq' }, hits } }), readDelay)
@@ -91,6 +103,7 @@ describe('--delete', () => {
   })
 
   afterEach(done => {
+    console.error = consoleError
     fs.rmSync(dir, { recursive: true })
     server.close(done)
   })
@@ -212,6 +225,69 @@ describe('--delete', () => {
       ids('source').should.eql(IDS)
       indexes.source.get('1')._source.should.eql({ test: false })
       done()
+    })
+  })
+
+  // an index without sequence numbers (Elasticsearch 9.4+), and a dump that goes on with a scroll id
+  ;['the index has no sequence numbers', '--scrollId is used'].forEach(name => {
+    const prepare = () => {
+      if (name.startsWith('--')) {
+        pages = toPages('source', 2)
+        return { scrollId: 'scroll' }
+      }
+      indexes.source.forEach(doc => Object.assign(doc, { _seq_no: -2, _primary_term: 0 }))
+    }
+
+    it(`keeps documents that are written back to the same index when ${name}`, done => {
+      const output = `http://127.0.0.1:${server.address().port}/source`
+      dump({ output, transform: 'doc._source.test = false', ...prepare() }, err => {
+        should(err).be.null()
+        ids('source').should.eql(IDS)
+        indexes.source.get('1')._source.should.eql({ test: false })
+        errors.should.eql(['kept 5 documents: they have no version to check for changes'])
+        done()
+      })
+    })
+
+    it(`deletes the documents after a dump to a file when ${name}`, done => {
+      dump({ output: path.join(dir, 'out.json'), ...prepare() }, err => {
+        should(err).be.null()
+        ids('source').should.be.empty()
+        done()
+      })
+    })
+  })
+
+  it('tells how many documents were not deleted', done => {
+    onDelete = () => 'cluster_block_exception'
+    dump({}, err => {
+      should(err).be.null()
+      ids('source').should.eql(IDS)
+      errors.should.eql(['kept 5 documents: the delete failed, status 403 cluster_block_exception'])
+      done()
+    })
+  })
+
+  it('does not mind a document that is already deleted', done => {
+    pages = toPages('source', 2)
+    indexes.source.delete('1')
+    dump({ output: path.join(dir, 'out.json'), scrollId: 'scroll' }, err => {
+      should(err).be.null()
+      ids('source').should.be.empty()
+      errors.should.be.empty()
+      done()
+    })
+  })
+
+  ;['input-params', 'params'].forEach(option => {
+    it(`writes the version of a document when --${option} asks for it`, done => {
+      version = '6.8.0'
+      const output = path.join(dir, 'out.json')
+      dump({ output, [option]: { version: 'true' } }, err => {
+        should(err).be.null()
+        fs.readFileSync(output, 'utf8').match(/"_version"/g).length.should.equal(5)
+        done()
+      })
     })
   })
 
