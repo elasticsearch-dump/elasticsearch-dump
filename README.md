@@ -390,6 +390,11 @@ Options
 --delete
                     Delete documents one-by-one from the input as they are
                     moved.  Will not delete the source index
+                    Documents are deleted after the output has them: after each
+                    batch for Elasticsearch, at the end for files and S3.
+                    If the output refuses a document, its batch (see --limit)
+                    stays in the input. So does a document that changes
+                    during the dump.
                     (default: false)
 
 --delete-with-routing
